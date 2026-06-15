@@ -104,6 +104,7 @@ test_vision_cosyvoice_compat.py
 
 # ===================== 测试录音和报告 =====================
 test_recordings/
+recordings/
 reports/
 
 # ===================== 模型文件目录 =====================

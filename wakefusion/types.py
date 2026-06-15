@@ -258,6 +258,13 @@ class RuntimeConfig(BaseModel):
     processing_timeout_sec: int = 60   # PROCESSING状态最大等待时间（秒）
 
 
+class RecordingConfig(BaseModel):
+    """Local WAV recording config for algorithm audio."""
+    enabled: bool = True
+    wav_dir: str = "recordings/audio"
+    segment_seconds: int = 1800
+
+
 class ZMQConfig(BaseModel):
     """ZMQ通信配置"""
     vision_pub_port: int = 5555       # 视觉数据发布端口
@@ -403,6 +410,7 @@ class AppConfig(BaseModel):
     vision: VisionConfig = Field(default_factory=VisionConfig)
     fusion: FusionConfig = Field(default_factory=FusionConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    recording: RecordingConfig = Field(default_factory=RecordingConfig)
     zmq: ZMQConfig = Field(default_factory=ZMQConfig)
     vision_wake: VisionWakeConfig = Field(default_factory=VisionWakeConfig)
     audio_threshold: AudioThresholdConfig = Field(default_factory=AudioThresholdConfig)

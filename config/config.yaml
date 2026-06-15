@@ -78,6 +78,12 @@ runtime:
   health_port: 8080  # 健康检查端口
   processing_timeout_sec: 60  # PROCESSING状态最大等待时间（秒）
 
+# 本地录音配置（旁路保存算法实际使用的 16kHz mono WAV，不阻塞主链路）
+recording:
+  enabled: true
+  wav_dir: "recordings/audio"
+  segment_seconds: 1800
+
 # ZMQ 通信配置
 zmq:
   # 数据流（PUB-SUB，允许丢帧）

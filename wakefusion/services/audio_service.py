@@ -31,6 +31,7 @@ import sounddevice as sd
 import torch
 import queue
 import time
+import wave
 import zmq
 import json
 import threading
@@ -63,6 +64,13 @@ AUDIO_GAIN = 10.0            # XVF3800 AEC通道增益（太高会clip成方波�
 RESCUE_SECONDS = 1.0         # 唤醒时回捞前 N 秒音频，防止指令开头丢失
 # ==========================================
 
+RECORD_WAV_ENABLED = True
+RECORD_WAV_DIR = "recordings/audio"
+RECORD_WAV_SEGMENT_SECONDS = 1800
+record_wav_queue = queue.Queue(maxsize=2048)
+record_wav_stop = threading.Event()
+record_wav_dropped = 0
+
 is_streaming = False
 cooldown_until = 0
 
@@ -93,6 +101,117 @@ voice_emb_last_emit_at: float = 0.0
 VOICE_EMB_TARGET_SAMPLES = int(3.0 * SAMPLE_RATE)  # 3 s of speech
 VOICE_EMB_COOLDOWN_S = 60.0                        # one emb per minute / interaction
 _voice_emb_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-emb")
+
+
+def _parse_env_bool(value, default):
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _configure_record_wav(config, config_path):
+    """Load WAV recording config and resolve the output dir to an absolute path."""
+    global RECORD_WAV_ENABLED, RECORD_WAV_DIR, RECORD_WAV_SEGMENT_SECONDS
+    rec_cfg = getattr(config, "recording", None)
+
+    enabled = bool(getattr(rec_cfg, "enabled", RECORD_WAV_ENABLED))
+    wav_dir = str(getattr(rec_cfg, "wav_dir", RECORD_WAV_DIR) or RECORD_WAV_DIR)
+    segment_seconds = int(getattr(rec_cfg, "segment_seconds", RECORD_WAV_SEGMENT_SECONDS) or RECORD_WAV_SEGMENT_SECONDS)
+
+    enabled = _parse_env_bool(_os.environ.get("WAKEFUSION_RECORD_WAV"), enabled)
+    wav_dir = _os.environ.get("WAKEFUSION_RECORD_WAV_DIR", wav_dir)
+    if "WAKEFUSION_RECORD_WAV_SEGMENT_SECONDS" in _os.environ:
+        segment_seconds = int(_os.environ["WAKEFUSION_RECORD_WAV_SEGMENT_SECONDS"])
+
+    RECORD_WAV_ENABLED = enabled
+    RECORD_WAV_SEGMENT_SECONDS = max(1, int(segment_seconds))
+    if not RECORD_WAV_ENABLED:
+        print("[audio-recorder] disabled by config", flush=True)
+        return
+
+    if _os.path.isabs(wav_dir):
+        RECORD_WAV_DIR = _os.path.abspath(wav_dir)
+        return
+
+    base_dir = _os.path.dirname(_os.path.abspath(config_path)) if config_path else _os.getcwd()
+    if _os.path.basename(base_dir).lower() == "config":
+        base_dir = _os.path.dirname(base_dir)
+    RECORD_WAV_DIR = _os.path.abspath(_os.path.join(base_dir, wav_dir))
+
+
+def _record_algorithm_audio(audio_float32):
+    """Queue the post-channel/post-gain audio used by the algorithms."""
+    global record_wav_dropped
+    if not RECORD_WAV_ENABLED:
+        return
+    try:
+        pcm16 = (np.clip(audio_float32, -1.0, 1.0) * 32767).astype(np.int16, copy=False)
+        record_wav_queue.put_nowait(pcm16.tobytes())
+    except queue.Full:
+        record_wav_dropped += 1
+    except Exception:
+        pass
+
+
+def _algorithm_wav_writer():
+    """Background WAV segment writer; never blocks the realtime audio callback."""
+    if not RECORD_WAV_ENABLED:
+        return
+    try:
+        _os.makedirs(RECORD_WAV_DIR, exist_ok=True)
+    except Exception as exc:
+        print(f"[audio-recorder] disabled: cannot create {RECORD_WAV_DIR!r}: {exc}", flush=True)
+        return
+
+    segment_frames = max(SAMPLE_RATE, int(RECORD_WAV_SEGMENT_SECONDS * SAMPLE_RATE))
+    part_index = 0
+    wav_file = None
+    frames_written = 0
+    last_drop_log = 0
+
+    def open_next_file():
+        nonlocal part_index, wav_file, frames_written
+        if wav_file is not None:
+            try:
+                wav_file.close()
+            except Exception:
+                pass
+        part_index += 1
+        frames_written = 0
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = _os.path.join(RECORD_WAV_DIR, f"wakefusion_algorithm_audio_{ts}_part{part_index:04d}.wav")
+        wav_file = wave.open(path, "wb")
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(SAMPLE_RATE)
+        print(f"[audio-recorder] recording algorithm audio -> {path}", flush=True)
+
+    try:
+        open_next_file()
+        while not record_wav_stop.is_set():
+            try:
+                pcm_bytes = record_wav_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if pcm_bytes is None:
+                break
+            try:
+                if frames_written >= segment_frames:
+                    open_next_file()
+                wav_file.writeframes(pcm_bytes)
+                frames_written += len(pcm_bytes) // 2
+                if record_wav_dropped and record_wav_dropped != last_drop_log:
+                    last_drop_log = record_wav_dropped
+                    print(f"[audio-recorder] dropped chunks={record_wav_dropped}", flush=True)
+            except Exception as exc:
+                print(f"[audio-recorder] write failed: {exc}", flush=True)
+                time.sleep(1.0)
+    finally:
+        if wav_file is not None:
+            try:
+                wav_file.close()
+            except Exception:
+                pass
 
 
 def _run_voice_emb_inference(snapshot_int16):
@@ -428,6 +547,7 @@ def main():
                 config_path = candidate
                 break
     config = get_config(config_path)
+    _configure_record_wav(config, config_path)
     zmq_config = config.zmq
     audio_threshold_config = config.audio_threshold
     conversation_config = config.conversation
@@ -624,6 +744,7 @@ def main():
 
         # 增益补偿并防止爆音裁剪
         new_data = np.clip(new_data * AUDIO_GAIN, -1.0, 1.0)
+        _record_algorithm_audio(new_data)
 
         if is_streaming:
             try:
@@ -693,6 +814,7 @@ def main():
     print("=" * 60)
 
     with stream:
+        threading.Thread(target=_algorithm_wav_writer, name="algorithm_wav_writer", daemon=True).start()
         try:
             while True:
                 sd.sleep(int(STEP_DURATION * 1000))
@@ -804,6 +926,11 @@ def main():
         except KeyboardInterrupt:
             print("\n🛑 服务已关闭。")
         finally:
+            record_wav_stop.set()
+            try:
+                record_wav_queue.put_nowait(None)
+            except Exception:
+                pass
             # 关闭ZMQ sockets
             try:
                 if zmq_pub_socket:
